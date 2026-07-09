@@ -1,0 +1,46 @@
+name: k0s
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: ["**.md", "docs/**", "LICENSE"]
+  pull_request:
+    paths-ignore: ["**.md", "docs/**", "LICENSE"]
+
+concurrency:
+  group: k0s-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: "-D warnings"
+  K0S_VERSION: v1.35.5-k0s.0
+
+jobs:
+  smoke:
+    name: k0s v1.35.5 smoke (${{ matrix.variant }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [flannel-rs, flannel-rs-hostgw]
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install kubectl
+        run: |
+          curl -fsSLo kubectl "https://dl.k8s.io/release/$(curl -fsSL https://dl.k8s.io/release/stable.txt)/bin/linux/amd64/kubectl"
+          chmod +x kubectl && sudo mv kubectl /usr/local/bin/kubectl
+          kubectl version --client
+
+      - name: Enable bridge netfilter
+        run: |
+          sudo modprobe br_netfilter
+          sudo sysctl -w net.bridge.bridge-nf-call-iptables=1
+
+      - name: Build flannel-rs image
+        run: docker build -t flannel-rs:dev .
+
+      - name: Run k0s smoke (${{ matrix.variant }})
+        run: bash tests/smoke/run-k0s.sh ${{ matrix.variant }}
