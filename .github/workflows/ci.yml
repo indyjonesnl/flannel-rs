@@ -79,6 +79,47 @@ jobs:
       - name: Run smoke (${{ matrix.variant }})
         run: bash tests/smoke/run.sh ${{ matrix.variant }}
 
+  smoke-dual:
+    name: kind dual-stack smoke (flannel-rs-dual)
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    # Allow-fail: flannel-rs is IPv4-only today, so this variant RED-fails by
+    # design. It documents the dual-stack gap and is the acceptance gate the
+    # IPv6 implementation slices turn green. Flip to required in the final slice.
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install kind and kubectl
+        run: |
+          curl -fsSLo kind https://kind.sigs.k8s.io/dl/v0.31.0/kind-linux-amd64
+          chmod +x kind && sudo mv kind /usr/local/bin/kind
+          curl -fsSLo kubectl "https://dl.k8s.io/release/$(curl -fsSL https://dl.k8s.io/release/stable.txt)/bin/linux/amd64/kubectl"
+          chmod +x kubectl && sudo mv kubectl /usr/local/bin/kubectl
+          kind version && kubectl version --client
+
+      # kind dual-stack needs the docker daemon to route IPv6 and program
+      # ip6tables. GH runners don't enable this by default.
+      - name: Enable IPv6 in docker
+        run: |
+          echo '{"ipv6": true, "ip6tables": true, "fixed-cidr-v6": "fd00:dead:beef::/48"}' \
+            | sudo tee /etc/docker/daemon.json
+          sudo systemctl restart docker
+          sudo modprobe ip6_tables || true
+
+      - name: Enable bridge netfilter
+        run: |
+          sudo modprobe br_netfilter
+          sudo sysctl -w net.bridge.bridge-nf-call-iptables=1
+          sudo sysctl -w net.bridge.bridge-nf-call-ip6tables=1
+
+      - name: Build flannel-rs image
+        run: docker build -t flannel-rs:dev .
+
+      - name: Run dual-stack smoke (flannel-rs-dual)
+        run: bash tests/smoke/run.sh flannel-rs-dual
+
   conformance:
     name: sig-network conformance (${{ matrix.variant }})
     needs: test
