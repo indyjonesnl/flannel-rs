@@ -46,10 +46,12 @@ kubectl --context "$CTX" rollout status deploy/smoke-client --timeout=300s
 # variant-agnostic (applies to flannel-go and flannel-rs identically), like the
 # image-pull buffer above.
 kubectl --context "$CTX" -n kube-system rollout status deploy/coredns --timeout=180s
-# Tell the asserts which backend is active (host-gw has no overlay device).
+# Tell the asserts which backend + IP family is active (host-gw has no overlay
+# device; dual adds IPv6 assertions on top of the IPv4 ones).
 case "$VARIANT" in
-  flannel-rs-hostgw) export BACKEND=host-gw ;;
-  *) export BACKEND=vxlan ;;
+  flannel-rs-hostgw) export BACKEND=host-gw IPFAMILY=ipv4 ;;
+  flannel-rs-dual)   export BACKEND=vxlan   IPFAMILY=dual ;;
+  *)                 export BACKEND=vxlan   IPFAMILY=ipv4 ;;
 esac
 bash "$ROOT/tests/smoke/assert.sh"
 echo "SMOKE PASSED: $VARIANT"
