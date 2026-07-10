@@ -1,0 +1,85 @@
+name: flannel-rs-k0s
+
+x-k0s-image: &k0s-image docker.io/k0sproject/k0s:${K0S_VERSION:-v1.35.5-k0s.0}
+x-k0s-node: &k0s-node
+  image: *k0s-image
+  network_mode: bridge
+  privileged: true
+  extra_hosts:
+    - host.docker.internal:host-gateway
+  volumes:
+    - /var/lib/k0s
+    - /var/log/pods
+    - ${K0S_CNI_BIN_DIR:-/tmp/flannel-rs-k0s/cni-bin}:/opt/cni/bin
+    - /dev/kmsg:/dev/kmsg:ro
+  tmpfs:
+    - /run
+    - /tmp
+  devices:
+    - /dev/kmsg
+  cap_add:
+    - sys_admin
+    - net_admin
+    - sys_ptrace
+    - sys_resource
+    - syslog
+  security_opt:
+    - seccomp:unconfined
+  restart: on-failure
+
+services:
+  k0s-controller:
+    <<: *k0s-node
+    container_name: flannel-rs-k0s-controller
+    hostname: flannel-rs-k0s-controller
+    ports:
+      - 6443:6443
+    # Disable konnectivity so the apiserver reaches kubelets directly (exec/logs/
+    # port-forward). The default konnectivity-agent is a pod that dials
+    # host.docker.internal:8132 — but pods resolve names via CoreDNS, which can't
+    # resolve host.docker.internal (it lives only in the node's /etc/hosts), so
+    # the tunnel never forms and every exec fails with "No agent available". All
+    # our nodes share one docker bridge, so direct apiserver->kubelet works and
+    # the tunnel is unnecessary. Smoke asserts depend on `kubectl exec`.
+    command: [k0s, controller, --enable-worker, --disable-components=konnectivity-server, --config, /etc/k0s/k0s.yaml]
+    configs:
+      - source: k0s.yaml
+        target: /etc/k0s/k0s.yaml
+
+  k0s-worker-1:
+    <<: *k0s-node
+    container_name: flannel-rs-k0s-worker-1
+    hostname: flannel-rs-k0s-worker-1
+    depends_on:
+      - k0s-controller
+    command: [k0s, worker, --token-file, /run/secrets/k0s/worker-token]
+    # NOTE: a service-level `volumes:` REPLACES the anchor's list (compose does
+    # not merge sequences), so every mount the worker needs must be repeated
+    # here — including the CNI bin dir. Without it `loopback` (staged into
+    # K0S_CNI_BIN_DIR by install_cni_loopback) is absent on the worker and every
+    # pod scheduled there fails sandbox setup with "loopback not found".
+    volumes:
+      - /var/lib/k0s
+      - /var/log/pods
+      - ${K0S_CNI_BIN_DIR:-/tmp/flannel-rs-k0s/cni-bin}:/opt/cni/bin
+      - /dev/kmsg:/dev/kmsg:ro
+      - ${K0S_WORKER_TOKEN_FILE:-/tmp/flannel-rs-k0s/worker-token}:/run/secrets/k0s/worker-token:ro
+
+configs:
+  k0s.yaml:
+    content: |
+      apiVersion: k0s.k0sproject.io/v1beta1
+      kind: ClusterConfig
+      metadata:
+        name: flannel-rs-k0s
+      spec:
+        api:
+          externalAddress: host.docker.internal
+          sans:
+            - host.docker.internal
+            - localhost
+        network:
+          provider: custom
+          podCIDR: 10.244.0.0/16
+        storage:
+          type: kine

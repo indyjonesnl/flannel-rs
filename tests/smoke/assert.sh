@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
-CTX="kind-flannel-rs"
+CTX="${CTX:-kind-flannel-rs}"
 k() { kubectl --context "$CTX" "$@"; }
 
 # Retry a command until it succeeds or the window elapses. Network state
@@ -22,6 +22,16 @@ retry() {
   done
 }
 
+# HTTP GET from inside a node container. kind nodes ship curl; k0s nodes are
+# Alpine and ship only BusyBox wget. Use whichever is present so the same
+# assertion works on both harnesses.
+node_http() {
+  local node="$1" url="$2"
+  docker exec "$node" sh -c \
+    'if command -v curl >/dev/null 2>&1; then exec curl -sS --max-time 5 "$0"; fi; exec wget -q -O - -T 5 "$0"' \
+    "$url"
+}
+
 echo "== wait for workloads =="
 k rollout status deploy/smoke-server --timeout=120s
 k rollout status deploy/smoke-client --timeout=120s
@@ -39,13 +49,16 @@ echo "server=$SRV_POD@$SRV_NODE ip=$SRV_IP  client=$CLI_POD@$CLI_NODE"
 BACKEND="${BACKEND:-vxlan}"
 echo "== assert 1: pod IP in node PodCIDR + device + routes (backend=$BACKEND) =="
 for node in $(k get nodes -o jsonpath='{.items[*].metadata.name}'); do
+  # Plain `ip link show` (no -d): k0s nodes run BusyBox iproute, which has no
+  # -d/--details flag and would fail the presence check even when the device
+  # exists. Presence is all this asserts; -d added nothing.
   if [ "$BACKEND" = "host-gw" ]; then
     # host-gw routes directly, with no overlay device.
-    if docker exec "$node" ip -d link show flannel.1 >/dev/null 2>&1; then
+    if docker exec "$node" ip link show flannel.1 >/dev/null 2>&1; then
       echo "FAIL: flannel.1 unexpectedly present on $node (host-gw uses no overlay)"; exit 1
     fi
   else
-    docker exec "$node" ip -d link show flannel.1 >/dev/null \
+    docker exec "$node" ip link show flannel.1 >/dev/null 2>&1 \
       || { echo "FAIL: flannel.1 missing on $node"; exit 1; }
   fi
 done
@@ -74,8 +87,8 @@ k rollout status deploy/hostport-server --timeout=120s
 HP_POD=$(k get pod -l app=hostport-server -o jsonpath='{.items[0].metadata.name}')
 HP_NODE=$(k get pod "$HP_POD" -o jsonpath='{.spec.nodeName}')
 echo "hostport pod $HP_POD on node $HP_NODE"
-# hostPort 31180 is published on the node the pod runs on; curl it from that node.
-retry 60 docker exec "$HP_NODE" curl -sS --max-time 5 "http://127.0.0.1:31180/hostname"
+# hostPort 31180 is published on the node the pod runs on; fetch it from that node.
+retry 60 node_http "$HP_NODE" "http://127.0.0.1:31180/hostname"
 echo "OK: hostPort reachable on $HP_NODE"
 
 echo "ALL ASSERTS PASSED"
