@@ -1,15 +1,16 @@
 use std::collections::HashMap;
 
-/// One remote node's endpoint. v4 fields are required in this slice; v6 fields
-/// are populated when the peer advertises an IPv6 lease.
+/// One remote node's endpoint. Fields are family-optional: a v6-only peer has
+/// `pod_cidr`/`public_ip` as `None` (runtime device/route support for v6-only
+/// lands in a later slice; a v4/dual peer behaves identically to before).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Peer {
     pub node: String,
-    pub pod_cidr: String,             // 10.244.2.0/24
-    pub public_ip: String,            // underlay node IP (v4)
-    pub pod_cidr_v6: Option<String>,  // fd00:10:244:2::/64 (dual-stack peers)
+    pub pod_cidr: Option<String>,  // v4 lease (None on v6-only clusters)
+    pub public_ip: Option<String>, // underlay v4 IP (None on v6-only clusters)
+    pub pod_cidr_v6: Option<String>, // fd00:10:244:2::/64 (dual-stack peers)
     pub public_ip_v6: Option<String>, // underlay node IP (v6)
-    pub vtep_mac: Option<String>,     // flannel.1 MAC (vxlan only; None for host-gw)
+    pub vtep_mac: Option<String>,  // flannel.1 MAC (vxlan only; None for host-gw)
 }
 
 #[derive(Debug, PartialEq)]
@@ -50,8 +51,8 @@ mod tests {
     fn peer(node: &str, mac: &str) -> Peer {
         Peer {
             node: node.into(),
-            pod_cidr: "10.244.2.0/24".into(),
-            public_ip: "172.18.0.3".into(),
+            pod_cidr: Some("10.244.2.0/24".into()),
+            public_ip: Some("172.18.0.3".into()),
             pod_cidr_v6: None,
             public_ip_v6: None,
             vtep_mac: Some(mac.into()),
@@ -101,9 +102,9 @@ mod tests {
     #[test]
     fn replaces_on_public_ip_change() {
         let mut old = peer("n2", "aa:bb");
-        old.public_ip = "172.18.0.3".into();
+        old.public_ip = Some("172.18.0.3".into());
         let mut new = peer("n2", "aa:bb");
-        new.public_ip = "172.18.0.9".into();
+        new.public_ip = Some("172.18.0.9".into());
         let mut installed = HashMap::new();
         installed.insert("n2".into(), old.clone());
         let mut desired = HashMap::new();

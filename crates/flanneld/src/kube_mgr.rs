@@ -17,8 +17,8 @@ pub struct KubeMgr {
 
 #[derive(Debug)]
 pub struct OwnNode {
-    pub pod_cidr: String,
-    pub public_ip: String,
+    pub pod_cidr: Option<String>,
+    pub public_ip: Option<String>,
     pub pod_cidr_v6: Option<String>,
     pub public_ip_v6: Option<String>,
 }
@@ -82,15 +82,18 @@ fn classify_pod_cidrs(cidrs: &[String]) -> (Option<String>, Option<String>) {
 
 /// Extract this node's lease inputs: PodCIDR(s) from spec (plural podCIDRs
 /// preferred, singular podCIDR as legacy fallback) and the InternalIP(s) from
-/// status, split by family. A v4 PodCIDR + v4 InternalIP are required in this
-/// slice; v6 values are optional.
+/// status, split by family. At least one family must supply a PodCIDR and at
+/// least one an InternalIP; a v6-only node yields `None` v4 fields (bootstrap
+/// rejects v6-only clusters until the runtime backend slice lands).
 fn extract_own_node(n: &Node) -> Result<OwnNode> {
     let spec = n.spec.as_ref();
-    let (v4_cidr, pod_cidr_v6) = match spec.and_then(|s| s.pod_cidrs.as_ref()) {
+    let (pod_cidr, pod_cidr_v6) = match spec.and_then(|s| s.pod_cidrs.as_ref()) {
         Some(list) if !list.is_empty() => classify_pod_cidrs(list),
         _ => (spec.and_then(|s| s.pod_cidr.clone()), None),
     };
-    let pod_cidr = v4_cidr.context("node has no IPv4 PodCIDR")?;
+    if pod_cidr.is_none() && pod_cidr_v6.is_none() {
+        anyhow::bail!("node has no PodCIDR");
+    }
 
     let internal: Vec<String> = n
         .status
@@ -106,12 +109,14 @@ fn extract_own_node(n: &Node) -> Result<OwnNode> {
     let public_ip = internal
         .iter()
         .find(|a| a.parse::<std::net::Ipv4Addr>().is_ok())
-        .cloned()
-        .context("node has no IPv4 InternalIP")?;
+        .cloned();
     let public_ip_v6 = internal
         .iter()
         .find(|a| a.parse::<std::net::Ipv6Addr>().is_ok())
         .cloned();
+    if public_ip.is_none() && public_ip_v6.is_none() {
+        anyhow::bail!("node has no InternalIP");
+    }
 
     Ok(OwnNode {
         pod_cidr,
@@ -180,19 +185,25 @@ pub fn desired_from_nodes(
     out
 }
 
-/// Decode a Node into a peer lease. All backends require public-ip + podCIDR +
-/// name. vxlan additionally requires a valid `backend-data` VtepMAC (the node is
-/// skipped without it); host-gw needs no VtepMAC, so `vtep_mac` is `None`.
+/// Decode a Node into a peer lease. A usable peer has complete data (podCIDR +
+/// public-ip) for at least one family + name. vxlan additionally requires a
+/// valid `backend-data` VtepMAC (the node is skipped without it); host-gw
+/// needs no VtepMAC, so `vtep_mac` is `None`.
 fn node_to_peer(n: &Node, backend: BackendType) -> Option<Peer> {
     let ann = n.metadata.annotations.as_ref()?;
-    let public_ip = ann.get(&annotation::key("public-ip"))?.clone();
     let spec = n.spec.as_ref()?;
-    let (v4_cidr, pod_cidr_v6) = match spec.pod_cidrs.as_ref() {
+    let (pod_cidr, pod_cidr_v6) = match spec.pod_cidrs.as_ref() {
         Some(list) if !list.is_empty() => classify_pod_cidrs(list),
         _ => (spec.pod_cidr.clone(), None),
     };
-    let pod_cidr = v4_cidr?;
+    let public_ip = ann.get(&annotation::key("public-ip")).cloned();
     let public_ip_v6 = ann.get(&annotation::key("public-ipv6")).cloned();
+    // A usable peer has complete data for at least one family.
+    let v4_ok = pod_cidr.is_some() && public_ip.is_some();
+    let v6_ok = pod_cidr_v6.is_some() && public_ip_v6.is_some();
+    if !v4_ok && !v6_ok {
+        return None;
+    }
     let vtep_mac = match backend {
         BackendType::Vxlan => {
             let bd = ann.get(&annotation::key("backend-data"))?;
@@ -300,8 +311,8 @@ mod tests {
     fn extract_own_node_reads_podcidr_and_internal_ip() {
         let n = node_with(Some("10.244.1.0/24"), vec![("InternalIP", "172.18.0.2")]);
         let own = extract_own_node(&n).unwrap();
-        assert_eq!(own.pod_cidr, "10.244.1.0/24");
-        assert_eq!(own.public_ip, "172.18.0.2");
+        assert_eq!(own.pod_cidr.as_deref(), Some("10.244.1.0/24"));
+        assert_eq!(own.public_ip.as_deref(), Some("172.18.0.2"));
     }
 
     #[test]
@@ -325,7 +336,29 @@ mod tests {
             vec![("ExternalIP", "1.2.3.4"), ("InternalIP", "172.18.0.2")],
         );
         let own = extract_own_node(&n).unwrap();
-        assert_eq!(own.public_ip, "172.18.0.2");
+        assert_eq!(own.public_ip.as_deref(), Some("172.18.0.2"));
+    }
+
+    #[test]
+    fn extract_own_node_v6_only() {
+        let n = node_dual(
+            "self",
+            vec!["fd00:10:244:1::/64"],
+            vec![("InternalIP", "fd00:cafe::2")],
+            vec![],
+        );
+        let own = extract_own_node(&n).unwrap();
+        assert_eq!(own.pod_cidr, None);
+        assert_eq!(own.public_ip, None);
+        assert_eq!(own.pod_cidr_v6.as_deref(), Some("fd00:10:244:1::/64"));
+        assert_eq!(own.public_ip_v6.as_deref(), Some("fd00:cafe::2"));
+    }
+
+    #[test]
+    fn extract_own_node_errors_with_no_podcidr_any_family() {
+        let n = node_dual("self", vec![], vec![("InternalIP", "172.18.0.2")], vec![]);
+        let err = extract_own_node(&n).unwrap_err().to_string();
+        assert!(err.contains("PodCIDR"), "got {err}");
     }
 
     // Build a Node with a name, optional podCIDR, and annotation key/value pairs.
@@ -367,8 +400,8 @@ mod tests {
         let n = node_with_annotations("n2", Some("10.244.2.0/24"), complete_annotations());
         let p = node_to_peer(&n, BackendType::Vxlan).expect("peer");
         assert_eq!(p.node, "n2");
-        assert_eq!(p.pod_cidr, "10.244.2.0/24");
-        assert_eq!(p.public_ip, "172.18.0.3");
+        assert_eq!(p.pod_cidr.as_deref(), Some("10.244.2.0/24"));
+        assert_eq!(p.public_ip.as_deref(), Some("172.18.0.3"));
         assert_eq!(p.vtep_mac.as_deref(), Some("ae:11:22:33:44:55"));
     }
 
@@ -379,9 +412,20 @@ mod tests {
         let n = node_with_annotations("n2", Some("10.244.2.0/24"), ann);
         let p = node_to_peer(&n, BackendType::HostGw).expect("peer");
         assert_eq!(p.node, "n2");
-        assert_eq!(p.pod_cidr, "10.244.2.0/24");
-        assert_eq!(p.public_ip, "172.18.0.3");
+        assert_eq!(p.pod_cidr.as_deref(), Some("10.244.2.0/24"));
+        assert_eq!(p.public_ip.as_deref(), Some("172.18.0.3"));
         assert_eq!(p.vtep_mac, None);
+    }
+
+    #[test]
+    fn node_to_peer_v6_only_decodes() {
+        let ann = vec![(annotation::key("public-ipv6"), "fd00:cafe::3".to_string())];
+        let n = node_dual("n2", vec!["fd00:10:244:2::/64"], vec![], ann);
+        let p = node_to_peer(&n, BackendType::HostGw).expect("peer");
+        assert_eq!(p.pod_cidr, None);
+        assert_eq!(p.public_ip, None);
+        assert_eq!(p.pod_cidr_v6.as_deref(), Some("fd00:10:244:2::/64"));
+        assert_eq!(p.public_ip_v6.as_deref(), Some("fd00:cafe::3"));
     }
 
     #[test]
@@ -449,9 +493,9 @@ mod tests {
         assert!(desired.contains_key("n2"));
         assert!(!desired.contains_key("self"));
         assert!(!desired.contains_key("n3"));
-        assert_eq!(desired["n2"].pod_cidr, "10.244.2.0/24");
+        assert_eq!(desired["n2"].pod_cidr.as_deref(), Some("10.244.2.0/24"));
         assert_eq!(desired["n2"].vtep_mac.as_deref(), Some("ae:11:22:33:44:55"));
-        assert_eq!(desired["n2"].public_ip, "172.18.0.3");
+        assert_eq!(desired["n2"].public_ip.as_deref(), Some("172.18.0.3"));
     }
 
     #[test]
@@ -519,8 +563,8 @@ mod tests {
             vec![],
         );
         let own = extract_own_node(&n).unwrap();
-        assert_eq!(own.pod_cidr, "10.244.1.0/24");
-        assert_eq!(own.public_ip, "172.18.0.2");
+        assert_eq!(own.pod_cidr.as_deref(), Some("10.244.1.0/24"));
+        assert_eq!(own.public_ip.as_deref(), Some("172.18.0.2"));
         assert_eq!(own.pod_cidr_v6.as_deref(), Some("fd00:10:244:1::/64"));
         assert_eq!(own.public_ip_v6.as_deref(), Some("fd00:cafe::2"));
     }
@@ -559,7 +603,7 @@ mod tests {
             ann,
         );
         let p = node_to_peer(&n, BackendType::Vxlan).expect("peer");
-        assert_eq!(p.pod_cidr, "10.244.2.0/24");
+        assert_eq!(p.pod_cidr.as_deref(), Some("10.244.2.0/24"));
         assert_eq!(p.pod_cidr_v6.as_deref(), Some("fd00:10:244:2::/64"));
         assert_eq!(p.public_ip_v6.as_deref(), Some("fd00:cafe::3"));
     }
