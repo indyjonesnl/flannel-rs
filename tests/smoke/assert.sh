@@ -47,6 +47,9 @@ echo "server=$SRV_POD@$SRV_NODE ip=$SRV_IP  client=$CLI_POD@$CLI_NODE"
 
 # Backend selected by the harness (vxlan default; host-gw has no overlay device).
 BACKEND="${BACKEND:-vxlan}"
+# IP family under test: "ipv4" (default) runs only the v4 asserts; "dual" also
+# runs the IPv6 assertions below. Single-stack callers leave this unset.
+IPFAMILY="${IPFAMILY:-ipv4}"
 echo "== assert 1: pod IP in node PodCIDR + device + routes (backend=$BACKEND) =="
 for node in $(k get nodes -o jsonpath='{.items[*].metadata.name}'); do
   # Plain `ip link show` (no -d): k0s nodes run BusyBox iproute, which has no
@@ -90,5 +93,43 @@ echo "hostport pod $HP_POD on node $HP_NODE"
 # hostPort 31180 is published on the node the pod runs on; fetch it from that node.
 retry 60 node_http "$HP_NODE" "http://127.0.0.1:31180/hostname"
 echo "OK: hostPort reachable on $HP_NODE"
+
+if [ "$IPFAMILY" = "dual" ]; then
+  echo "== dual-stack: IPv6 addresses =="
+  # status.podIPs is the plural list; the IPv6 entry is the one containing ':'.
+  SRV_IP6=$(k get pod "$SRV_POD" -o jsonpath='{.status.podIPs[*].ip}' | tr ' ' '\n' | grep ':' || true)
+  [ -n "$SRV_IP6" ] || { echo "FAIL: server pod $SRV_POD has no IPv6 address (status.podIPs) — flannel-rs is IPv4-only"; exit 1; }
+  CLI_IP6=$(k get pod "$CLI_POD" -o jsonpath='{.status.podIPs[*].ip}' | tr ' ' '\n' | grep ':' || true)
+  [ -n "$CLI_IP6" ] || { echo "FAIL: client pod $CLI_POD has no IPv6 address (status.podIPs) — flannel-rs is IPv4-only"; exit 1; }
+  echo "server6=$SRV_IP6 client6=$CLI_IP6"
+
+  echo "== dual-stack: IPv6 PodCIDR + device + route =="
+  # spec.podCIDRs is plural in dual-stack; the IPv6 CIDR contains ':'.
+  SRV_CIDR6=$(k get node "$SRV_NODE" -o jsonpath='{.spec.podCIDRs[*]}' | tr ' ' '\n' | grep ':' || true)
+  [ -n "$SRV_CIDR6" ] || { echo "FAIL: node $SRV_NODE has no IPv6 PodCIDR (spec.podCIDRs)"; exit 1; }
+  python3 - "$SRV_IP6" "$SRV_CIDR6" <<'PY'
+import sys, ipaddress
+ip, cidr = sys.argv[1], sys.argv[2]
+assert ipaddress.ip_address(ip) in ipaddress.ip_network(cidr), f"{ip} not in {cidr}"
+print(f"OK: {ip} in {cidr}")
+PY
+  if [ "$BACKEND" != "host-gw" ]; then
+    for node in $(k get nodes -o jsonpath='{.items[*].metadata.name}'); do
+      docker exec "$node" ip link show flannel-v6.1 >/dev/null 2>&1 \
+        || { echo "FAIL: flannel-v6.1 missing on $node"; exit 1; }
+    done
+  fi
+  docker exec "$CLI_NODE" ip -6 route | grep -q "$SRV_CIDR6" \
+    || { echo "FAIL: no IPv6 route to $SRV_CIDR6 on $CLI_NODE"; exit 1; }
+  echo "OK: IPv6 device + route + pod addresses present"
+
+  echo "== dual-stack: IPv6 cross-node ping =="
+  retry 60 k exec "$CLI_POD" -- ping -6 -c3 -W2 "$SRV_IP6"
+
+  echo "== dual-stack: IPv6 cross-node TCP/HTTP =="
+  retry 60 k exec "$CLI_POD" -- curl -sS -g --max-time 5 "http://[$SRV_IP6]:80/hostname"
+
+  echo "ALL DUAL-STACK ASSERTS PASSED"
+fi
 
 echo "ALL ASSERTS PASSED"

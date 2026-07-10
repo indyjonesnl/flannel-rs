@@ -55,6 +55,7 @@ ensure_bridge_netfilter() {
 #   cluster_up <flannel-go|flannel-rs|flannel-rs-hostgw>
 cluster_up() {
   local variant="${1:?cluster_up: variant required}"
+  local kind_config="$ROOT/deploy/kind-cluster.yaml"
   case "$variant" in
     flannel-go) MANIFEST="$ROOT/deploy/flannel-go.yaml" ;;
     flannel-rs) MANIFEST="$ROOT/deploy/flannel-rs.yaml" ;;
@@ -64,14 +65,23 @@ cluster_up() {
       MANIFEST="$(mktemp --suffix=-flannel-rs-hostgw.yaml)"
       sed 's/"Type": "vxlan"/"Type": "host-gw"/' "$ROOT/deploy/flannel-rs.yaml" > "$MANIFEST"
       ;;
+    flannel-rs-dual)
+      # Dual-stack: same image + manifest as flannel-rs, plus the two IPv6 keys
+      # injected into net-conf.json. IPv6Network MUST equal kind-cluster-dual's
+      # v6 podSubnet (fd00:10:244::/56). Uses the dual-stack kind config.
+      MANIFEST="$(mktemp --suffix=-flannel-rs-dual.yaml)"
+      sed 's|\("Network": "10.244.0.0/16",\)|\1\n      "EnableIPv6": true,\n      "IPv6Network": "fd00:10:244::/56",|' \
+        "$ROOT/deploy/flannel-rs.yaml" > "$MANIFEST"
+      kind_config="$ROOT/deploy/kind-cluster-dual.yaml"
+      ;;
     *) echo "unknown variant $variant"; exit 2 ;;
   esac
 
-  kind create cluster --config "$ROOT/deploy/kind-cluster.yaml"
+  kind create cluster --config "$kind_config"
   install_cni_bridge
   ensure_bridge_netfilter
   case "$variant" in
-    flannel-rs | flannel-rs-hostgw)
+    flannel-rs | flannel-rs-hostgw | flannel-rs-dual)
       kind load docker-image flannel-rs:dev --name "$CLUSTER_NAME" ;;
   esac
   kubectl --context "$CTX" apply -f "$MANIFEST"
