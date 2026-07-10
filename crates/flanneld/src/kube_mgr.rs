@@ -555,6 +555,25 @@ mod tests {
     }
 
     #[test]
+    fn classify_pod_cidrs_ignores_malformed_entries() {
+        let (v4, v6) = classify_pod_cidrs(&[
+            "not-a-cidr".to_string(),
+            "10.244.1.0/24".to_string(),
+            "garbage".to_string(),
+            "fd00:10:244:1::/64".to_string(),
+        ]);
+        assert_eq!(v4.as_deref(), Some("10.244.1.0/24"));
+        assert_eq!(v6.as_deref(), Some("fd00:10:244:1::/64"));
+    }
+
+    #[test]
+    fn classify_pod_cidrs_empty_is_none() {
+        let (v4, v6) = classify_pod_cidrs(&[]);
+        assert_eq!(v4, None);
+        assert_eq!(v6, None);
+    }
+
+    #[test]
     fn extract_own_node_reads_dual_podcidrs_and_ips() {
         let n = node_dual(
             "self",
@@ -606,5 +625,26 @@ mod tests {
         assert_eq!(p.pod_cidr.as_deref(), Some("10.244.2.0/24"));
         assert_eq!(p.pod_cidr_v6.as_deref(), Some("fd00:10:244:2::/64"));
         assert_eq!(p.public_ip_v6.as_deref(), Some("fd00:cafe::3"));
+    }
+
+    #[test]
+    fn extract_own_node_prefers_plural_podcidrs_over_singular() {
+        let n = Node {
+            spec: Some(NodeSpec {
+                pod_cidrs: Some(vec!["10.244.7.0/24".to_string()]),
+                pod_cidr: Some("10.244.9.0/24".to_string()),
+                ..Default::default()
+            }),
+            status: Some(NodeStatus {
+                addresses: Some(vec![NodeAddress {
+                    type_: "InternalIP".into(),
+                    address: "172.18.0.2".into(),
+                }]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let own = extract_own_node(&n).unwrap();
+        assert_eq!(own.pod_cidr.as_deref(), Some("10.244.7.0/24"));
     }
 }
