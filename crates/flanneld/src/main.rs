@@ -77,10 +77,12 @@ async fn try_bootstrap(mgr: &KubeMgr, nl: &Netlink) -> Result<BootstrapState> {
     let cidr: Ipv4Network = own.pod_cidr.parse().context("parse own PodCIDR")?;
     // Sanity check (parity: flannel verifies the lease sits within the network).
     // Non-fatal: kube assigns the PodCIDR, so just surface a misconfiguration.
-    if let Ok(net) = nc.network.parse::<Ipv4Network>() {
-        if !crate::subnet::subnet_in_network(cidr, net) {
-            warn!(subnet = %own.pod_cidr, network = %nc.network,
-                  "node PodCIDR is not within the flannel Network");
+    if let Some(net_str) = nc.network.as_deref() {
+        if let Ok(net) = net_str.parse::<Ipv4Network>() {
+            if !crate::subnet::subnet_in_network(cidr, net) {
+                warn!(subnet = %own.pod_cidr, network = %net_str,
+                      "node PodCIDR is not within the flannel Network");
+            }
         }
     }
     let gateway = cidr.network();
@@ -118,7 +120,7 @@ async fn try_bootstrap(mgr: &KubeMgr, nl: &Netlink) -> Result<BootstrapState> {
     };
 
     let env = SubnetEnv {
-        network: Some(nc.network.clone()),
+        network: nc.network.clone(),
         subnet: Some(own.pod_cidr.clone()),
         ipv6_network: None,
         ipv6_subnet: None,
@@ -134,7 +136,7 @@ async fn try_bootstrap(mgr: &KubeMgr, nl: &Netlink) -> Result<BootstrapState> {
     Ok(BootstrapState {
         dev_idx,
         backend,
-        network: nc.network.clone(),
+        network: nc.network.clone().unwrap_or_else(|| own.pod_cidr.clone()),
         subnet: own.pod_cidr.clone(),
     })
 }
@@ -356,7 +358,7 @@ mod tests {
     fn classify_accepts_vxlan() {
         let raw = r#"{"Network":"10.244.0.0/16","Backend":{"Type":"vxlan"}}"#;
         let (nc, backend) = classify_net_conf(raw).unwrap();
-        assert_eq!(nc.network, "10.244.0.0/16");
+        assert_eq!(nc.network.as_deref(), Some("10.244.0.0/16"));
         assert_eq!(backend, BackendType::Vxlan);
     }
 
@@ -364,7 +366,7 @@ mod tests {
     fn classify_accepts_host_gw() {
         let raw = r#"{"Network":"10.244.0.0/16","Backend":{"Type":"host-gw"}}"#;
         let (nc, backend) = classify_net_conf(raw).unwrap();
-        assert_eq!(nc.network, "10.244.0.0/16");
+        assert_eq!(nc.network.as_deref(), Some("10.244.0.0/16"));
         assert_eq!(backend, BackendType::HostGw);
     }
 }
