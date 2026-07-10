@@ -118,8 +118,10 @@ async fn try_bootstrap(mgr: &KubeMgr, nl: &Netlink) -> Result<BootstrapState> {
     };
 
     let env = SubnetEnv {
-        network: nc.network.clone(),
-        subnet: own.pod_cidr.clone(),
+        network: Some(nc.network.clone()),
+        subnet: Some(own.pod_cidr.clone()),
+        ipv6_network: None,
+        ipv6_subnet: None,
         mtu,
         ipmasq: true,
     };
