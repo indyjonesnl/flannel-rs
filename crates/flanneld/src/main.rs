@@ -108,13 +108,20 @@ async fn try_bootstrap(mgr: &KubeMgr, nl: &Netlink) -> Result<BootstrapState> {
                 .ensure_vxlan(DEV, VNI, DSTPORT, local, gateway, mtu)
                 .await?;
             info!(%mac, idx, "vxlan device ready");
-            mgr.publish(backend, &own.public_ip, Some(&mac)).await?;
+            mgr.publish(
+                backend,
+                &own.public_ip,
+                own.public_ip_v6.as_deref(),
+                Some(&mac),
+            )
+            .await?;
             idx
         }
         BackendType::HostGw => {
             let oif = nl.link_index_by_ip(local).await?;
             info!(oif, "host-gw: peer routes via host NIC");
-            mgr.publish(backend, &own.public_ip, None).await?;
+            mgr.publish(backend, &own.public_ip, own.public_ip_v6.as_deref(), None)
+                .await?;
             oif
         }
     };
@@ -122,8 +129,8 @@ async fn try_bootstrap(mgr: &KubeMgr, nl: &Netlink) -> Result<BootstrapState> {
     let env = SubnetEnv {
         network: nc.network.clone(),
         subnet: Some(own.pod_cidr.clone()),
-        ipv6_network: None,
-        ipv6_subnet: None,
+        ipv6_network: nc.ipv6_network.clone(),
+        ipv6_subnet: own.pod_cidr_v6.clone(),
         mtu,
         ipmasq: true,
     };

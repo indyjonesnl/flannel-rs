@@ -1,12 +1,15 @@
 use std::collections::HashMap;
 
-/// One remote node's VXLAN endpoint.
+/// One remote node's endpoint. v4 fields are required in this slice; v6 fields
+/// are populated when the peer advertises an IPv6 lease.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Peer {
     pub node: String,
-    pub pod_cidr: String,         // 10.244.2.0/24
-    pub public_ip: String,        // underlay node IP
-    pub vtep_mac: Option<String>, // flannel.1 MAC on the peer (vxlan only; None for host-gw)
+    pub pod_cidr: String,             // 10.244.2.0/24
+    pub public_ip: String,            // underlay node IP (v4)
+    pub pod_cidr_v6: Option<String>,  // fd00:10:244:2::/64 (dual-stack peers)
+    pub public_ip_v6: Option<String>, // underlay node IP (v6)
+    pub vtep_mac: Option<String>,     // flannel.1 MAC (vxlan only; None for host-gw)
 }
 
 #[derive(Debug, PartialEq)]
@@ -49,6 +52,8 @@ mod tests {
             node: node.into(),
             pod_cidr: "10.244.2.0/24".into(),
             public_ip: "172.18.0.3".into(),
+            pod_cidr_v6: None,
+            public_ip_v6: None,
             vtep_mac: Some(mac.into()),
         }
     }
