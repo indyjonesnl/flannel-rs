@@ -5,7 +5,8 @@ use cni::env::CniArgs;
 use cni::error::CniError;
 use cni::result::{CniResult, IpResult};
 use ipnetwork::Ipv4Network;
-use std::net::Ipv4Addr;
+use std::collections::HashSet;
+use std::net::{IpAddr, Ipv4Addr};
 
 const DEFAULT_DATA_DIR: &str = "/var/lib/cni/networks";
 
@@ -58,14 +59,25 @@ pub fn cmd_add(args: &CniArgs, stdin: &str) -> Result<String, CniError> {
         .lock()
         .map_err(|e| CniError::new(11, "failed to lock data dir").with_details(e.to_string()))?;
 
-    let leased = store
+    let leased_all = store
         .leased()
         .map_err(|e| CniError::new(5, "read leases").with_details(e.to_string()))?;
+    let leased_v4: HashSet<Ipv4Addr> = leased_all
+        .iter()
+        .filter_map(|a| match a {
+            IpAddr::V4(v) => Some(*v),
+            IpAddr::V6(_) => None,
+        })
+        .collect();
+    let last_v4 = match store.last_reserved(0) {
+        Some(IpAddr::V4(v)) => Some(v),
+        _ => None,
+    };
     let ip = alloc
-        .next_ip(&leased, store.last_reserved())
+        .next_ip(&leased_v4, last_v4)
         .ok_or_else(|| CniError::new(7, "no IP addresses available in range"))?;
     store
-        .reserve(ip, &args.container_id, &args.ifname)
+        .reserve(IpAddr::V4(ip), 0, &args.container_id, &args.ifname)
         .map_err(|e| CniError::new(5, "write lease").with_details(e.to_string()))?;
 
     let result = CniResult {
