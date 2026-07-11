@@ -33,6 +33,8 @@ fn resolve_delegate(
         None if command == "DEL" => subnetenv::SubnetEnv {
             network: String::new(),
             subnet: String::new(),
+            ipv6_network: None,
+            ipv6_subnet: None,
             mtu: 0,
             ipmasq: false,
         },
@@ -102,6 +104,8 @@ mod tests {
         subnetenv::SubnetEnv {
             network: "10.244.0.0/16".into(),
             subnet: "10.244.1.0/24".into(),
+            ipv6_network: None,
+            ipv6_subnet: None,
             mtu: 1450,
             ipmasq: true,
         }

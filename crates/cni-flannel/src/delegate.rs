@@ -52,12 +52,18 @@ pub fn build_delegate(conf: &FlannelConf, env: &SubnetEnv) -> Value {
     if d.get("type").and_then(|t| t.as_str()) == Some("bridge") && !d.contains_key("isGateway") {
         d.insert("isGateway".into(), json!(true));
     }
+    let mut ranges = vec![json!([{ "subnet": env.subnet }])];
+    let mut routes = vec![json!({ "dst": env.network })];
+    if let (Some(n6), Some(s6)) = (&env.ipv6_network, &env.ipv6_subnet) {
+        ranges.push(json!([{ "subnet": s6 }]));
+        routes.push(json!({ "dst": n6 }));
+    }
     d.insert(
         "ipam".into(),
         json!({
             "type": "host-local",
-            "ranges": [[{"subnet": env.subnet}]],
-            "routes": [{"dst": env.network}],
+            "ranges": ranges,
+            "routes": routes,
         }),
     );
     Value::Object(d)
@@ -71,6 +77,19 @@ mod tests {
         SubnetEnv {
             network: "10.244.0.0/16".into(),
             subnet: "10.244.1.0/24".into(),
+            ipv6_network: None,
+            ipv6_subnet: None,
+            mtu: 1450,
+            ipmasq: true,
+        }
+    }
+
+    fn dual_env() -> SubnetEnv {
+        SubnetEnv {
+            network: "10.244.0.0/16".into(),
+            subnet: "10.244.1.0/24".into(),
+            ipv6_network: Some("fd00:10:244::/56".into()),
+            ipv6_subnet: Some("fd00:10:244:1::/64".into()),
             mtu: 1450,
             ipmasq: true,
         }
@@ -101,5 +120,25 @@ mod tests {
         assert_eq!(d["mtu"], 9000);
         assert_eq!(d["ipMasq"], true);
         assert!(d.get("isGateway").is_none());
+    }
+
+    #[test]
+    fn dual_stack_delegate_has_two_ranges_and_routes() {
+        let conf =
+            FlannelConf::parse(r#"{"name":"cbr0","cniVersion":"0.3.1","delegate":{}}"#).unwrap();
+        let d = build_delegate(&conf, &dual_env());
+        assert_eq!(d["ipam"]["ranges"][0][0]["subnet"], "10.244.1.0/24");
+        assert_eq!(d["ipam"]["ranges"][1][0]["subnet"], "fd00:10:244:1::/64");
+        assert_eq!(d["ipam"]["routes"][0]["dst"], "10.244.0.0/16");
+        assert_eq!(d["ipam"]["routes"][1]["dst"], "fd00:10:244::/56");
+    }
+
+    #[test]
+    fn v4_only_delegate_has_single_range_and_route() {
+        let conf =
+            FlannelConf::parse(r#"{"name":"cbr0","cniVersion":"0.3.1","delegate":{}}"#).unwrap();
+        let d = build_delegate(&conf, &env());
+        assert_eq!(d["ipam"]["ranges"].as_array().unwrap().len(), 1);
+        assert_eq!(d["ipam"]["routes"].as_array().unwrap().len(), 1);
     }
 }
