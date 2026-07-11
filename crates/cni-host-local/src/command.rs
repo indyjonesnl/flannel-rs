@@ -1,12 +1,12 @@
-use crate::alloc::Allocator;
+use crate::alloc::{Allocator, Allocator6};
 use crate::store::Store;
 use cni::config::NetConf;
 use cni::env::CniArgs;
 use cni::error::CniError;
 use cni::result::{CniResult, IpResult};
-use ipnetwork::Ipv4Network;
+use ipnetwork::IpNetwork;
 use std::collections::HashSet;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 const DEFAULT_DATA_DIR: &str = "/var/lib/cni/networks";
 
@@ -14,35 +14,6 @@ fn load(stdin: &str) -> Result<NetConf, CniError> {
     NetConf::parse(stdin).map_err(|e| {
         CniError::new(6, "failed to decode network config").with_details(e.to_string())
     })
-}
-
-fn allocator_for(nc: &NetConf) -> Result<Allocator, CniError> {
-    let range = nc
-        .ipam
-        .ranges
-        .first()
-        .and_then(|r| r.first())
-        .ok_or_else(|| CniError::new(7, "ipam.ranges is empty"))?;
-    let net: Ipv4Network = range
-        .subnet
-        .parse()
-        .map_err(|_| CniError::new(7, format!("invalid subnet {}", range.subnet)))?;
-    // Guard against a misconfigured wide range: allocation materializes the host
-    // set, so cap at /16 (flannel hands host-local a per-node /24).
-    if net.prefix() < 16 {
-        return Err(CniError::new(
-            7,
-            format!("subnet {} too large (min prefix /16)", range.subnet),
-        ));
-    }
-    let gw: Option<Ipv4Addr> = match &range.gateway {
-        Some(g) => Some(
-            g.parse()
-                .map_err(|_| CniError::new(7, format!("invalid gateway {g}")))?,
-        ),
-        None => None,
-    };
-    Ok(Allocator::new(net, gw))
 }
 
 fn store_for(nc: &NetConf) -> Result<Store, CniError> {
@@ -53,32 +24,104 @@ fn store_for(nc: &NetConf) -> Result<Store, CniError> {
 
 pub fn cmd_add(args: &CniArgs, stdin: &str) -> Result<String, CniError> {
     let nc = load(stdin)?;
-    let alloc = allocator_for(&nc)?;
     let store = store_for(&nc)?;
     let _lock = store
         .lock()
         .map_err(|e| CniError::new(11, "failed to lock data dir").with_details(e.to_string()))?;
 
-    let leased_all = store
+    let leased = store
         .leased()
         .map_err(|e| CniError::new(5, "read leases").with_details(e.to_string()))?;
-    let leased_v4: HashSet<Ipv4Addr> = leased_all
+    let leased_v4: HashSet<Ipv4Addr> = leased
         .iter()
         .filter_map(|a| match a {
             IpAddr::V4(v) => Some(*v),
             IpAddr::V6(_) => None,
         })
         .collect();
-    let last_v4 = match store.last_reserved(0) {
-        Some(IpAddr::V4(v)) => Some(v),
-        _ => None,
-    };
-    let ip = alloc
-        .next_ip(&leased_v4, last_v4)
-        .ok_or_else(|| CniError::new(7, "no IP addresses available in range"))?;
-    store
-        .reserve(IpAddr::V4(ip), 0, &args.container_id, &args.ifname)
-        .map_err(|e| CniError::new(5, "write lease").with_details(e.to_string()))?;
+    let leased_v6: HashSet<Ipv6Addr> = leased
+        .iter()
+        .filter_map(|a| match a {
+            IpAddr::V6(v) => Some(*v),
+            IpAddr::V4(_) => None,
+        })
+        .collect();
+
+    // Allocate one IP per range-group first (pure/read-only), then reserve all —
+    // so a failure in a later family leaves no partial lease on disk.
+    let mut chosen: Vec<(IpAddr, usize)> = Vec::new();
+    let mut ips: Vec<IpResult> = Vec::new();
+    for (i, group) in nc.ipam.ranges.iter().enumerate() {
+        let range = group
+            .first()
+            .ok_or_else(|| CniError::new(7, "ipam.ranges group is empty"))?;
+        let net: IpNetwork = range
+            .subnet
+            .parse()
+            .map_err(|_| CniError::new(7, format!("invalid subnet {}", range.subnet)))?;
+        match net {
+            IpNetwork::V4(n4) => {
+                if n4.prefix() < 16 {
+                    return Err(CniError::new(
+                        7,
+                        format!("subnet {} too large (min prefix /16)", range.subnet),
+                    ));
+                }
+                let gw: Option<Ipv4Addr> = match &range.gateway {
+                    Some(g) => Some(
+                        g.parse()
+                            .map_err(|_| CniError::new(7, format!("invalid gateway {g}")))?,
+                    ),
+                    None => None,
+                };
+                let alloc = Allocator::new(n4, gw);
+                let last = match store.last_reserved(i) {
+                    Some(IpAddr::V4(v)) => Some(v),
+                    _ => None,
+                };
+                let ip = alloc
+                    .next_ip(&leased_v4, last)
+                    .ok_or_else(|| CniError::new(7, "no IPv4 addresses available in range"))?;
+                chosen.push((IpAddr::V4(ip), i));
+                ips.push(IpResult {
+                    version: "4".into(),
+                    address: format!("{}/{}", ip, alloc.prefix()),
+                    gateway: Some(alloc.gateway().to_string()),
+                });
+            }
+            IpNetwork::V6(n6) => {
+                let gw: Option<Ipv6Addr> = match &range.gateway {
+                    Some(g) => Some(
+                        g.parse()
+                            .map_err(|_| CniError::new(7, format!("invalid gateway {g}")))?,
+                    ),
+                    None => None,
+                };
+                let alloc = Allocator6::new(n6, gw);
+                let last = match store.last_reserved(i) {
+                    Some(IpAddr::V6(v)) => Some(v),
+                    _ => None,
+                };
+                let ip = alloc
+                    .next_ip(&leased_v6, last)
+                    .ok_or_else(|| CniError::new(7, "no IPv6 addresses available in range"))?;
+                chosen.push((IpAddr::V6(ip), i));
+                ips.push(IpResult {
+                    version: "6".into(),
+                    address: format!("{}/{}", ip, alloc.prefix()),
+                    gateway: Some(alloc.gateway().to_string()),
+                });
+            }
+        }
+    }
+    if ips.is_empty() {
+        return Err(CniError::new(7, "ipam.ranges is empty"));
+    }
+    for (ip, i) in &chosen {
+        store
+            .reserve(*ip, *i, &args.container_id, &args.ifname)
+            .map_err(|e| CniError::new(5, "write lease").with_details(e.to_string()))?;
+    }
 
     let result = CniResult {
         cni_version: if nc.cni_version.is_empty() {
@@ -86,11 +129,7 @@ pub fn cmd_add(args: &CniArgs, stdin: &str) -> Result<String, CniError> {
         } else {
             nc.cni_version.clone()
         },
-        ips: vec![IpResult {
-            version: "4".into(),
-            address: format!("{}/{}", ip, alloc.prefix()),
-            gateway: Some(alloc.gateway().to_string()),
-        }],
+        ips,
         routes: nc.ipam.routes.clone(),
     };
     Ok(result.to_json())
@@ -194,6 +233,25 @@ mod tests {
         assert!(cmd_check(&args("CHECK", "cid1"), &c).is_err());
         cmd_add(&args("ADD", "cid1"), &c).unwrap();
         assert!(cmd_check(&args("CHECK", "cid1"), &c).is_ok());
+    }
+
+    fn dual_conf(data_dir: &str) -> String {
+        format!(
+            r#"{{"cniVersion":"0.3.1","name":"cbr0","ipam":{{"type":"host-local","ranges":[[{{"subnet":"10.244.1.0/24"}}],[{{"subnet":"fd00:10:244:1::/64"}}]],"routes":[{{"dst":"10.244.0.0/16"}},{{"dst":"fd00:10:244::/56"}}],"dataDir":"{data_dir}"}}}}"#
+        )
+    }
+
+    #[test]
+    fn add_allocates_one_ip_per_family() {
+        let tmp = tempfile::tempdir().unwrap();
+        let c = dual_conf(tmp.path().to_str().unwrap());
+        let out = cmd_add(&args("ADD", "cid1"), &c).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["ips"].as_array().unwrap().len(), 2);
+        assert_eq!(v["ips"][0]["version"], "4");
+        assert_eq!(v["ips"][0]["address"], "10.244.1.2/24");
+        assert_eq!(v["ips"][1]["version"], "6");
+        assert_eq!(v["ips"][1]["address"], "fd00:10:244:1::2/64");
     }
 
     #[test]
