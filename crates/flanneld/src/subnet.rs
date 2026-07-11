@@ -6,20 +6,35 @@ pub fn subnet_in_network(subnet: Ipv4Network, network: Ipv4Network) -> bool {
     network.contains(subnet.network()) && network.contains(subnet.broadcast())
 }
 
-/// Inputs needed to render /run/flannel/subnet.env.
+/// Inputs needed to render /run/flannel/subnet.env. Each family is optional; a
+/// family's lines are emitted only when both its network and subnet are present.
 pub struct SubnetEnv {
-    pub network: String, // cluster CIDR, e.g. 10.244.0.0/16
-    pub subnet: String,  // this node's lease, e.g. 10.244.1.0/24
+    pub network: Option<String>,      // v4 cluster CIDR, e.g. 10.244.0.0/16
+    pub subnet: Option<String>,       // v4 node lease, e.g. 10.244.1.0/24
+    pub ipv6_network: Option<String>, // v6 cluster CIDR, e.g. fd00:10:244::/56
+    pub ipv6_subnet: Option<String>,  // v6 node lease, e.g. fd00:10:244:1::/64
     pub mtu: u32,
     pub ipmasq: bool,
 }
 
 impl SubnetEnv {
     pub fn render(&self) -> String {
-        format!(
-            "FLANNEL_NETWORK={}\nFLANNEL_SUBNET={}\nFLANNEL_MTU={}\nFLANNEL_IPMASQ={}\n",
-            self.network, self.subnet, self.mtu, self.ipmasq
-        )
+        let mut s = String::new();
+        if let (Some(network), Some(subnet)) = (&self.network, &self.subnet) {
+            s.push_str(&format!(
+                "FLANNEL_NETWORK={network}\nFLANNEL_SUBNET={subnet}\n"
+            ));
+        }
+        if let (Some(n6), Some(s6)) = (&self.ipv6_network, &self.ipv6_subnet) {
+            s.push_str(&format!(
+                "FLANNEL_IPV6_NETWORK={n6}\nFLANNEL_IPV6_SUBNET={s6}\n"
+            ));
+        }
+        s.push_str(&format!(
+            "FLANNEL_MTU={}\nFLANNEL_IPMASQ={}\n",
+            self.mtu, self.ipmasq
+        ));
+        s
     }
 }
 
@@ -38,16 +53,52 @@ mod tests {
     use super::*;
 
     #[test]
-    fn renders_subnet_env() {
+    fn renders_v4_only_subnet_env_identically_to_today() {
         let e = SubnetEnv {
-            network: "10.244.0.0/16".into(),
-            subnet: "10.244.1.0/24".into(),
+            network: Some("10.244.0.0/16".into()),
+            subnet: Some("10.244.1.0/24".into()),
+            ipv6_network: None,
+            ipv6_subnet: None,
             mtu: 1450,
             ipmasq: true,
         };
         assert_eq!(
             e.render(),
             "FLANNEL_NETWORK=10.244.0.0/16\nFLANNEL_SUBNET=10.244.1.0/24\nFLANNEL_MTU=1450\nFLANNEL_IPMASQ=true\n"
+        );
+    }
+
+    #[test]
+    fn renders_dual_stack_subnet_env() {
+        let e = SubnetEnv {
+            network: Some("10.244.0.0/16".into()),
+            subnet: Some("10.244.1.0/24".into()),
+            ipv6_network: Some("fd00:10:244::/56".into()),
+            ipv6_subnet: Some("fd00:10:244:1::/64".into()),
+            mtu: 1450,
+            ipmasq: true,
+        };
+        assert_eq!(
+            e.render(),
+            "FLANNEL_NETWORK=10.244.0.0/16\nFLANNEL_SUBNET=10.244.1.0/24\n\
+             FLANNEL_IPV6_NETWORK=fd00:10:244::/56\nFLANNEL_IPV6_SUBNET=fd00:10:244:1::/64\n\
+             FLANNEL_MTU=1450\nFLANNEL_IPMASQ=true\n"
+        );
+    }
+
+    #[test]
+    fn renders_v6_only_subnet_env() {
+        let e = SubnetEnv {
+            network: None,
+            subnet: None,
+            ipv6_network: Some("fd00:10:244::/56".into()),
+            ipv6_subnet: Some("fd00:10:244:1::/64".into()),
+            mtu: 1450,
+            ipmasq: true,
+        };
+        assert_eq!(
+            e.render(),
+            "FLANNEL_IPV6_NETWORK=fd00:10:244::/56\nFLANNEL_IPV6_SUBNET=fd00:10:244:1::/64\nFLANNEL_MTU=1450\nFLANNEL_IPMASQ=true\n"
         );
     }
 

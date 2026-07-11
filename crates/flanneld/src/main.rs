@@ -36,6 +36,8 @@ enum Fatal {
     NetConf(String),
     #[error("unsupported backend {0:?}; only vxlan and host-gw are supported")]
     Backend(String),
+    #[error("IPv6-only runtime is not yet supported (pending the backend slice)")]
+    IPv6OnlyUnsupported,
 }
 
 /// State assembled by a successful bootstrap that the reconcile loop needs.
@@ -72,15 +74,28 @@ async fn try_bootstrap(mgr: &KubeMgr, nl: &Netlink) -> Result<BootstrapState> {
         .context("read /etc/kube-flannel/net-conf.json")?;
     let (nc, backend) = classify_net_conf(&raw)?; // Fatal -> bails, downcasts in bootstrap()
 
+    // v6-only clusters parse and render subnet.env, but the device/route path is
+    // still IPv4-only until the backend slice. Fail fast rather than half-configure.
+    if !nc.enable_ipv4 {
+        return Err(Fatal::IPv6OnlyUnsupported.into());
+    }
+
     let own = mgr.own_node().await?; // node-not-found / no-PodCIDR -> transient
-    let local: Ipv4Addr = own.public_ip.parse().context("parse node IP")?;
-    let cidr: Ipv4Network = own.pod_cidr.parse().context("parse own PodCIDR")?;
+    let own_public_ip = own
+        .public_ip
+        .clone()
+        .context("node has no IPv4 InternalIP")?;
+    let own_pod_cidr = own.pod_cidr.clone().context("node has no IPv4 PodCIDR")?;
+    let local: Ipv4Addr = own_public_ip.parse().context("parse node IP")?;
+    let cidr: Ipv4Network = own_pod_cidr.parse().context("parse own PodCIDR")?;
     // Sanity check (parity: flannel verifies the lease sits within the network).
     // Non-fatal: kube assigns the PodCIDR, so just surface a misconfiguration.
-    if let Ok(net) = nc.network.parse::<Ipv4Network>() {
-        if !crate::subnet::subnet_in_network(cidr, net) {
-            warn!(subnet = %own.pod_cidr, network = %nc.network,
-                  "node PodCIDR is not within the flannel Network");
+    if let Some(net_str) = nc.network.as_deref() {
+        if let Ok(net) = net_str.parse::<Ipv4Network>() {
+            if !crate::subnet::subnet_in_network(cidr, net) {
+                warn!(subnet = %own_pod_cidr, network = %net_str,
+                      "node PodCIDR is not within the flannel Network");
+            }
         }
     }
     let gateway = cidr.network();
@@ -106,20 +121,29 @@ async fn try_bootstrap(mgr: &KubeMgr, nl: &Netlink) -> Result<BootstrapState> {
                 .ensure_vxlan(DEV, VNI, DSTPORT, local, gateway, mtu)
                 .await?;
             info!(%mac, idx, "vxlan device ready");
-            mgr.publish(backend, &own.public_ip, Some(&mac)).await?;
+            mgr.publish(
+                backend,
+                &own_public_ip,
+                own.public_ip_v6.as_deref(),
+                Some(&mac),
+            )
+            .await?;
             idx
         }
         BackendType::HostGw => {
             let oif = nl.link_index_by_ip(local).await?;
             info!(oif, "host-gw: peer routes via host NIC");
-            mgr.publish(backend, &own.public_ip, None).await?;
+            mgr.publish(backend, &own_public_ip, own.public_ip_v6.as_deref(), None)
+                .await?;
             oif
         }
     };
 
     let env = SubnetEnv {
         network: nc.network.clone(),
-        subnet: own.pod_cidr.clone(),
+        subnet: Some(own_pod_cidr.clone()),
+        ipv6_network: nc.ipv6_network.clone(),
+        ipv6_subnet: own.pod_cidr_v6.clone(),
         mtu,
         ipmasq: true,
     };
@@ -132,8 +156,8 @@ async fn try_bootstrap(mgr: &KubeMgr, nl: &Netlink) -> Result<BootstrapState> {
     Ok(BootstrapState {
         dev_idx,
         backend,
-        network: nc.network.clone(),
-        subnet: own.pod_cidr.clone(),
+        network: nc.network.clone().unwrap_or_else(|| own_pod_cidr.clone()),
+        subnet: own_pod_cidr.clone(),
     })
 }
 
@@ -201,7 +225,7 @@ async fn reconcile_from_store(
                     },
                 };
                 if added {
-                    info!(node = %p.node, cidr = %p.pod_cidr, ?backend, "peer added");
+                    info!(node = %p.node, cidr = ?p.pod_cidr, ?backend, "peer added");
                     next.insert(p.node.clone(), p);
                 } else {
                     next.remove(&p.node); // re-attempt next event/resync
@@ -354,7 +378,7 @@ mod tests {
     fn classify_accepts_vxlan() {
         let raw = r#"{"Network":"10.244.0.0/16","Backend":{"Type":"vxlan"}}"#;
         let (nc, backend) = classify_net_conf(raw).unwrap();
-        assert_eq!(nc.network, "10.244.0.0/16");
+        assert_eq!(nc.network.as_deref(), Some("10.244.0.0/16"));
         assert_eq!(backend, BackendType::Vxlan);
     }
 
@@ -362,7 +386,15 @@ mod tests {
     fn classify_accepts_host_gw() {
         let raw = r#"{"Network":"10.244.0.0/16","Backend":{"Type":"host-gw"}}"#;
         let (nc, backend) = classify_net_conf(raw).unwrap();
-        assert_eq!(nc.network, "10.244.0.0/16");
+        assert_eq!(nc.network.as_deref(), Some("10.244.0.0/16"));
         assert_eq!(backend, BackendType::HostGw);
+    }
+
+    #[test]
+    fn classify_still_accepts_dual_stack() {
+        let raw = r#"{"Network":"10.244.0.0/16","EnableIPv6":true,"IPv6Network":"fd00:10:244::/56","Backend":{"Type":"vxlan"}}"#;
+        let (nc, backend) = classify_net_conf(raw).unwrap();
+        assert!(nc.enable_ipv6);
+        assert_eq!(backend, BackendType::Vxlan);
     }
 }

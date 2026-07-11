@@ -168,7 +168,12 @@ impl Netlink {
     pub async fn add_route(&self, dev: u32, peer: &Peer) -> Result<()> {
         use netlink_packet_route::route::RouteFlag;
 
-        let net: Ipv4Network = peer.pod_cidr.parse().context("parse peer cidr")?;
+        let net: Ipv4Network = peer
+            .pod_cidr
+            .as_deref()
+            .context("peer has no IPv4 CIDR")?
+            .parse()
+            .context("parse peer cidr")?;
         // Route the peer's pod CIDR via the peer's VTEP IP (x.x.x.0) with the
         // ONLINK flag, matching upstream flannel. Without a gateway the route is
         // a connected route and the kernel ARPs for the individual destination
@@ -197,8 +202,18 @@ impl Netlink {
     /// (`oif`). No encapsulation, no onlink — peers are directly L2-reachable, so
     /// the kernel ARPs for the node IP normally. Idempotent (tolerates EEXIST).
     pub async fn add_host_gw_route(&self, oif: u32, peer: &Peer) -> Result<()> {
-        let net: Ipv4Network = peer.pod_cidr.parse().context("parse peer cidr")?;
-        let gw: Ipv4Addr = peer.public_ip.parse().context("parse peer node IP")?;
+        let net: Ipv4Network = peer
+            .pod_cidr
+            .as_deref()
+            .context("peer has no IPv4 CIDR")?
+            .parse()
+            .context("parse peer cidr")?;
+        let gw: Ipv4Addr = peer
+            .public_ip
+            .as_deref()
+            .context("peer has no IPv4 IP")?
+            .parse()
+            .context("parse peer node IP")?;
         let r = self
             .handle
             .route()
@@ -221,7 +236,12 @@ impl Netlink {
     pub async fn del_host_gw_route(&self, oif: u32, peer: &Peer) -> Result<()> {
         use netlink_packet_route::route::{RouteAddress, RouteAttribute};
 
-        let net: Ipv4Network = peer.pod_cidr.parse().context("parse peer cidr")?;
+        let net: Ipv4Network = peer
+            .pod_cidr
+            .as_deref()
+            .context("peer has no IPv4 CIDR")?
+            .parse()
+            .context("parse peer cidr")?;
         let dst = net.network();
         let mut routes = self.handle.route().get(rtnetlink::IpVersion::V4).execute();
         while let Some(route) = routes.try_next().await? {
@@ -251,9 +271,17 @@ impl Netlink {
                 .as_deref()
                 .context("vxlan peer missing VtepMAC")?,
         )?;
-        let cidr: Ipv4Network = peer.pod_cidr.parse()?;
+        let cidr: Ipv4Network = peer
+            .pod_cidr
+            .as_deref()
+            .context("peer has no IPv4 CIDR")?
+            .parse()?;
         let vtep_ip = cidr.network();
-        let public: Ipv4Addr = peer.public_ip.parse()?;
+        let public: Ipv4Addr = peer
+            .public_ip
+            .as_deref()
+            .context("peer has no IPv4 IP")?
+            .parse()?;
         // neigh: peer overlay IP (x.x.x.0) -> peer flannel.1 MAC (resolves the
         // inner-frame destination MAC for the peer's subnet route).
         self.handle
@@ -276,7 +304,10 @@ impl Netlink {
             .execute()
             .await
         {
-            tracing::warn!("add fdb entry for peer {} failed: {e:?}", peer.public_ip);
+            tracing::warn!(
+                "add fdb entry for peer {} failed: {e:?}",
+                peer.public_ip.as_deref().unwrap_or("?")
+            );
         }
         Ok(())
     }
@@ -286,7 +317,12 @@ impl Netlink {
         use netlink_packet_route::route::{RouteAddress, RouteAttribute};
         use netlink_packet_route::AddressFamily;
 
-        let net: Ipv4Network = peer.pod_cidr.parse().context("parse peer cidr")?;
+        let net: Ipv4Network = peer
+            .pod_cidr
+            .as_deref()
+            .context("peer has no IPv4 CIDR")?
+            .parse()
+            .context("parse peer cidr")?;
         let vtep_ip = net.network(); // x.x.x.0
         let mac = parse_mac(
             peer.vtep_mac
