@@ -1,6 +1,6 @@
 use cni::result::CniResult;
-use ipnetwork::Ipv4Network;
-use std::net::Ipv4Addr;
+use ipnetwork::IpNetwork;
+use std::net::IpAddr;
 
 /// Linux IFNAMSIZ allows at most 15 usable characters in an interface name.
 const IFNAME_MAX: usize = 15;
@@ -32,44 +32,68 @@ pub fn temp_cont_name(container_id: &str) -> String {
     format!("vethc{id}")
 }
 
-/// The pod's address+prefix, gateway, and route destinations from the IPAM result.
-pub struct IpPlan {
-    pub addr: Ipv4Addr,
+/// One IP family's address+prefix, gateway, and route destinations.
+pub struct FamilyPlan {
+    pub addr: IpAddr,
     pub prefix: u8,
-    pub gateway: Option<Ipv4Addr>,
-    pub routes: Vec<Ipv4Network>,
+    pub gateway: Option<IpAddr>,
+    pub routes: Vec<IpNetwork>,
+}
+
+/// The pod's per-family IP plan from the IPAM result. At least one family is present.
+pub struct IpPlan {
+    pub v4: Option<FamilyPlan>,
+    pub v6: Option<FamilyPlan>,
 }
 
 pub fn ip_plan(result: &CniResult) -> anyhow::Result<IpPlan> {
-    let ip = result
-        .ips
-        .first()
-        .ok_or_else(|| anyhow::anyhow!("IPAM result has no IPs"))?;
-    let net: Ipv4Network = ip
-        .address
-        .parse()
-        .map_err(|_| anyhow::anyhow!("bad IPAM address {}", ip.address))?;
-    let gateway = match &ip.gateway {
-        Some(g) => Some(
-            g.parse()
-                .map_err(|_| anyhow::anyhow!("bad IPAM gateway {g}"))?,
-        ),
-        None => None,
-    };
-    let mut routes = Vec::new();
-    for r in &result.routes {
-        routes.push(
-            r.dst
-                .parse()
-                .map_err(|_| anyhow::anyhow!("bad route dst {}", r.dst))?,
-        );
+    let mut v4: Option<FamilyPlan> = None;
+    let mut v6: Option<FamilyPlan> = None;
+    for ip in &result.ips {
+        let net: IpNetwork = ip
+            .address
+            .parse()
+            .map_err(|_| anyhow::anyhow!("bad IPAM address {}", ip.address))?;
+        let gateway = match &ip.gateway {
+            Some(g) => Some(
+                g.parse::<IpAddr>()
+                    .map_err(|_| anyhow::anyhow!("bad IPAM gateway {g}"))?,
+            ),
+            None => None,
+        };
+        let fp = FamilyPlan {
+            addr: net.ip(),
+            prefix: net.prefix(),
+            gateway,
+            routes: Vec::new(),
+        };
+        match net {
+            IpNetwork::V4(_) => v4 = Some(fp),
+            IpNetwork::V6(_) => v6 = Some(fp),
+        }
     }
-    Ok(IpPlan {
-        addr: net.ip(),
-        prefix: net.prefix(),
-        gateway,
-        routes,
-    })
+    for r in &result.routes {
+        let net: IpNetwork = r
+            .dst
+            .parse()
+            .map_err(|_| anyhow::anyhow!("bad route dst {}", r.dst))?;
+        match net {
+            IpNetwork::V4(_) => {
+                if let Some(p) = &mut v4 {
+                    p.routes.push(net);
+                }
+            }
+            IpNetwork::V6(_) => {
+                if let Some(p) = &mut v6 {
+                    p.routes.push(net);
+                }
+            }
+        }
+    }
+    if v4.is_none() && v6.is_none() {
+        anyhow::bail!("IPAM result has no IPs");
+    }
+    Ok(IpPlan { v4, v6 })
 }
 
 #[cfg(test)]
@@ -98,12 +122,30 @@ mod tests {
     }
 
     #[test]
-    fn ip_plan_extracts_from_result() {
+    fn ip_plan_v4_only() {
         let r = CniResult::parse(r#"{"cniVersion":"0.3.1","ips":[{"version":"4","address":"10.244.1.2/24","gateway":"10.244.1.1"}],"routes":[{"dst":"10.244.0.0/16"}]}"#).unwrap();
         let p = ip_plan(&r).unwrap();
-        assert_eq!(p.addr, "10.244.1.2".parse::<Ipv4Addr>().unwrap());
-        assert_eq!(p.prefix, 24);
-        assert_eq!(p.gateway, Some("10.244.1.1".parse().unwrap()));
-        assert_eq!(p.routes[0].to_string(), "10.244.0.0/16");
+        let v4 = p.v4.expect("v4 plan");
+        assert_eq!(v4.addr, "10.244.1.2".parse::<std::net::IpAddr>().unwrap());
+        assert_eq!(v4.prefix, 24);
+        assert_eq!(v4.gateway, Some("10.244.1.1".parse().unwrap()));
+        assert_eq!(v4.routes[0].to_string(), "10.244.0.0/16");
+        assert!(p.v6.is_none());
+    }
+
+    #[test]
+    fn ip_plan_dual_splits_families_and_routes() {
+        let r = CniResult::parse(r#"{"cniVersion":"0.3.1","ips":[{"version":"4","address":"10.244.1.2/24","gateway":"10.244.1.1"},{"version":"6","address":"fd00:10:244:1::2/64","gateway":"fd00:10:244:1::1"}],"routes":[{"dst":"10.244.0.0/16"},{"dst":"fd00:10:244::/56"}]}"#).unwrap();
+        let p = ip_plan(&r).unwrap();
+        let v4 = p.v4.expect("v4");
+        let v6 = p.v6.expect("v6");
+        assert_eq!(v4.addr.to_string(), "10.244.1.2");
+        assert_eq!(v4.routes.len(), 1);
+        assert_eq!(v4.routes[0].to_string(), "10.244.0.0/16");
+        assert_eq!(v6.addr.to_string(), "fd00:10:244:1::2");
+        assert_eq!(v6.prefix, 64);
+        assert_eq!(v6.gateway, Some("fd00:10:244:1::1".parse().unwrap()));
+        assert_eq!(v6.routes.len(), 1);
+        assert_eq!(v6.routes[0].to_string(), "fd00:10:244::/56");
     }
 }

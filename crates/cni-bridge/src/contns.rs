@@ -1,8 +1,8 @@
-use crate::plan::IpPlan;
+use crate::plan::{FamilyPlan, IpPlan};
 use anyhow::{Context, Result};
 use futures::TryStreamExt;
 use nix::sched::{setns, CloneFlags};
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 /// Inside the container netns (identified by `netns_path`): find the moved interface
 /// (currently named `temp_name`), rename it to `ifname`, bring it up, assign the
@@ -61,36 +61,83 @@ async fn configure(
         .execute()
         .await
         .context("set iface up")?;
+    if let Some(fp) = &plan.v4 {
+        apply_family(&h, idx, fp, add_default_route).await?;
+    }
+    if let Some(fp) = &plan.v6 {
+        apply_family(&h, idx, fp, add_default_route).await?;
+    }
+    Ok(())
+}
+
+/// Assign one family's address, its routes (via the family gateway), and an
+/// optional default route, using the address-family-correct netlink builders.
+async fn apply_family(
+    h: &rtnetlink::Handle,
+    idx: u32,
+    fp: &FamilyPlan,
+    add_default_route: bool,
+) -> Result<()> {
     h.address()
-        .add(idx, plan.addr.into(), plan.prefix)
+        .add(idx, fp.addr, fp.prefix)
         .execute()
         .await
         .context("assign pod ip")?;
 
-    let gw = plan.gateway;
-    for net in &plan.routes {
-        let mut req = h
-            .route()
-            .add()
-            .v4()
-            .destination_prefix(net.network(), net.prefix())
-            .output_interface(idx);
-        if let Some(g) = gw {
-            req = req.gateway(g);
+    for net in &fp.routes {
+        match net {
+            ipnetwork::IpNetwork::V4(n) => {
+                let mut req = h
+                    .route()
+                    .add()
+                    .v4()
+                    .destination_prefix(n.network(), n.prefix())
+                    .output_interface(idx);
+                if let Some(IpAddr::V4(g)) = fp.gateway {
+                    req = req.gateway(g);
+                }
+                let _ = req.execute().await;
+            }
+            ipnetwork::IpNetwork::V6(n) => {
+                let mut req = h
+                    .route()
+                    .add()
+                    .v6()
+                    .destination_prefix(n.network(), n.prefix())
+                    .output_interface(idx);
+                if let Some(IpAddr::V6(g)) = fp.gateway {
+                    req = req.gateway(g);
+                }
+                let _ = req.execute().await;
+            }
         }
-        let _ = req.execute().await; // ignore EEXIST-style duplicates
     }
+
     if add_default_route {
-        if let Some(g) = gw {
-            let _ = h
-                .route()
-                .add()
-                .v4()
-                .destination_prefix(Ipv4Addr::UNSPECIFIED, 0)
-                .gateway(g)
-                .output_interface(idx)
-                .execute()
-                .await;
+        match fp.gateway {
+            Some(IpAddr::V4(g)) => {
+                let _ = h
+                    .route()
+                    .add()
+                    .v4()
+                    .destination_prefix(Ipv4Addr::UNSPECIFIED, 0)
+                    .gateway(g)
+                    .output_interface(idx)
+                    .execute()
+                    .await;
+            }
+            Some(IpAddr::V6(g)) => {
+                let _ = h
+                    .route()
+                    .add()
+                    .v6()
+                    .destination_prefix(Ipv6Addr::UNSPECIFIED, 0)
+                    .gateway(g)
+                    .output_interface(idx)
+                    .execute()
+                    .await;
+            }
+            None => {}
         }
     }
     Ok(())
