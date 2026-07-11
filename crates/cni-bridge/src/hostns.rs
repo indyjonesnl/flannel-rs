@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use futures::TryStreamExt;
 use rtnetlink::Handle;
-use std::net::Ipv4Addr;
+use std::net::IpAddr;
 use std::os::fd::RawFd;
 
 /// Look up a link's index by name; None if absent.
@@ -114,14 +114,10 @@ async fn set_hairpin(handle: &Handle, idx: u32) -> Result<()> {
 pub async fn set_bridge_gateway(
     handle: &Handle,
     bridge_idx: u32,
-    gw: Ipv4Addr,
+    gw: IpAddr,
     prefix: u8,
 ) -> Result<()> {
-    let r = handle
-        .address()
-        .add(bridge_idx, gw.into(), prefix)
-        .execute()
-        .await;
+    let r = handle.address().add(bridge_idx, gw, prefix).execute().await;
     if let Err(rtnetlink::Error::NetlinkError(e)) = r {
         if e.raw_code() != -17 {
             // EEXIST ok

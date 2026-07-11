@@ -9,6 +9,7 @@ use cni::result::CniResult;
 use cni::version::VersionResult;
 use config::BridgeConf;
 use std::io::Read;
+use std::net::IpAddr;
 use std::process::ExitCode;
 
 fn read_stdin() -> String {
@@ -96,23 +97,30 @@ async fn wire_pod(
         return Err(err(5, "attach host veth").with_details(format!("{e:#}")));
     }
 
-    // 6. isGateway: bridge IP + ip_forward
+    // 6. isGateway: set the bridge IP per family + enable forwarding per family.
     if conf.is_gateway {
-        if let Some(gw) = ipam
-            .ips
-            .first()
-            .and_then(|i| i.gateway.as_ref())
-            .and_then(|g| g.parse().ok())
-        {
-            let prefix = ipam.ips[0]
-                .address
-                .split('/')
-                .nth(1)
-                .and_then(|p| p.parse().ok())
-                .unwrap_or(24);
-            let _ = hostns::set_bridge_gateway(h, bridge_idx, gw, prefix).await;
+        for ip in &ipam.ips {
+            let gw = ip.gateway.as_ref().and_then(|g| g.parse::<IpAddr>().ok());
+            if let Some(gw) = gw {
+                let default_prefix = match gw {
+                    IpAddr::V4(_) => 24,
+                    IpAddr::V6(_) => 64,
+                };
+                let prefix = ip
+                    .address
+                    .split('/')
+                    .nth(1)
+                    .and_then(|p| p.parse().ok())
+                    .unwrap_or(default_prefix);
+                let _ = hostns::set_bridge_gateway(h, bridge_idx, gw, prefix).await;
+            }
         }
-        let _ = std::fs::write("/proc/sys/net/ipv4/ip_forward", "1");
+        if ipam.ips.iter().any(|i| i.version == "4") {
+            let _ = std::fs::write("/proc/sys/net/ipv4/ip_forward", "1");
+        }
+        if ipam.ips.iter().any(|i| i.version == "6") {
+            let _ = std::fs::write("/proc/sys/net/ipv6/conf/all/forwarding", "1");
+        }
     }
     Ok(())
 }

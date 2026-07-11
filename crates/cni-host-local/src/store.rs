@@ -2,7 +2,7 @@ use fs2::FileExt;
 use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io;
-use std::net::Ipv4Addr;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
 /// Disk-backed lease store, format-compatible with Go host-local:
@@ -25,29 +25,38 @@ impl Store {
         Ok(f)
     }
 
-    pub fn leased(&self) -> io::Result<HashSet<Ipv4Addr>> {
+    pub fn leased(&self) -> io::Result<HashSet<IpAddr>> {
         let mut set = HashSet::new();
         for entry in fs::read_dir(&self.dir)? {
             let name = entry?.file_name().to_string_lossy().to_string();
-            if let Ok(ip) = name.parse::<Ipv4Addr>() {
+            if let Ok(ip) = name.parse::<IpAddr>() {
                 set.insert(ip);
             }
         }
         Ok(set)
     }
 
-    pub fn last_reserved(&self) -> Option<Ipv4Addr> {
-        fs::read_to_string(self.dir.join("last_reserved_ip.0"))
+    pub fn last_reserved(&self, range_idx: usize) -> Option<IpAddr> {
+        fs::read_to_string(self.dir.join(format!("last_reserved_ip.{range_idx}")))
             .ok()
             .and_then(|s| s.trim().parse().ok())
     }
 
-    pub fn reserve(&self, ip: Ipv4Addr, container_id: &str, ifname: &str) -> io::Result<()> {
+    pub fn reserve(
+        &self,
+        ip: IpAddr,
+        range_idx: usize,
+        container_id: &str,
+        ifname: &str,
+    ) -> io::Result<()> {
         fs::write(
             self.dir.join(ip.to_string()),
             format!("{container_id}\n{ifname}"),
         )?;
-        fs::write(self.dir.join("last_reserved_ip.0"), ip.to_string())?;
+        fs::write(
+            self.dir.join(format!("last_reserved_ip.{range_idx}")),
+            ip.to_string(),
+        )?;
         Ok(())
     }
 
@@ -55,7 +64,7 @@ impl Store {
         for entry in fs::read_dir(&self.dir)? {
             let entry = entry?;
             let name = entry.file_name().to_string_lossy().to_string();
-            if name.parse::<Ipv4Addr>().is_err() {
+            if name.parse::<IpAddr>().is_err() {
                 continue;
             }
             let content = fs::read_to_string(entry.path()).unwrap_or_default();
@@ -73,7 +82,7 @@ impl Store {
         for entry in fs::read_dir(&self.dir)? {
             let entry = entry?;
             let name = entry.file_name().to_string_lossy().to_string();
-            if name.parse::<Ipv4Addr>().is_err() {
+            if name.parse::<IpAddr>().is_err() {
                 continue;
             }
             let content = fs::read_to_string(entry.path()).unwrap_or_default();
@@ -90,7 +99,7 @@ impl Store {
 mod tests {
     use super::*;
 
-    fn ip(s: &str) -> Ipv4Addr {
+    fn ip(s: &str) -> std::net::IpAddr {
         s.parse().unwrap()
     }
 
@@ -98,9 +107,9 @@ mod tests {
     fn reserve_then_leased_and_last() {
         let tmp = tempfile::tempdir().unwrap();
         let s = Store::new(tmp.path().to_str().unwrap(), "cbr0").unwrap();
-        s.reserve(ip("10.244.1.2"), "cid1", "eth0").unwrap();
+        s.reserve(ip("10.244.1.2"), 0, "cid1", "eth0").unwrap();
         assert!(s.leased().unwrap().contains(&ip("10.244.1.2")));
-        assert_eq!(s.last_reserved(), Some(ip("10.244.1.2")));
+        assert_eq!(s.last_reserved(0), Some(ip("10.244.1.2")));
         assert!(s.has("cid1", "eth0").unwrap());
     }
 
@@ -108,12 +117,23 @@ mod tests {
     fn release_is_idempotent_and_targeted() {
         let tmp = tempfile::tempdir().unwrap();
         let s = Store::new(tmp.path().to_str().unwrap(), "cbr0").unwrap();
-        s.reserve(ip("10.244.1.2"), "cid1", "eth0").unwrap();
-        s.reserve(ip("10.244.1.3"), "cid2", "eth0").unwrap();
+        s.reserve(ip("10.244.1.2"), 0, "cid1", "eth0").unwrap();
+        s.reserve(ip("10.244.1.3"), 0, "cid2", "eth0").unwrap();
         s.release("cid1", "eth0").unwrap();
         assert!(!s.leased().unwrap().contains(&ip("10.244.1.2")));
         assert!(s.leased().unwrap().contains(&ip("10.244.1.3")));
         s.release("cid1", "eth0").unwrap();
         assert!(!s.has("cid1", "eth0").unwrap());
+    }
+
+    #[test]
+    fn v6_lease_round_trips_and_uses_range_index() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = Store::new(tmp.path().to_str().unwrap(), "cbr0").unwrap();
+        s.reserve(ip("fd00:10:244:1::2"), 1, "cid1", "eth0")
+            .unwrap();
+        assert!(s.leased().unwrap().contains(&ip("fd00:10:244:1::2")));
+        assert_eq!(s.last_reserved(1), Some(ip("fd00:10:244:1::2")));
+        assert_eq!(s.last_reserved(0), None);
     }
 }
